@@ -5,6 +5,7 @@ class TokenLimits:
             "qwen3-coder-plus": 1000000,
             "Qwen/Qwen3-Coder-480B-A35B-Instruct": 1000000,
             "Qwen/Qwen3-Coder-30B-A3B-Instruct": 20000,
+            "kimi-k2.7-code": 200000,
         },
         "openai": {
             "gpt-4": 8192,
@@ -14,6 +15,7 @@ class TokenLimits:
             "gpt-nano": 400000 - 20000,
             "gpt-5-mini": 400000 - 20000,
             "gpt-5-codex": 400000 - 20000,
+            "kimi-k2.7-code": 200000,
         },
         "anthropic": {
             "claude-2": 100000,
