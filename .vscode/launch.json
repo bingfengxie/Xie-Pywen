@@ -1,0 +1,27 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "uv‑Python: Launch File",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${file}",
+            "console": "integratedTerminal",
+            "justMyCode": false,       // 关键：可以步入第三方库源码（pywen、http调用内部）
+            "python": "${workspaceFolder}/.venv/bin/python",
+            "env": {
+                "PYWEN_DEBUG": "1"     // 可放入项目需要的环境变量
+            }
+        },
+        {
+            "name": "uv‑Attach 附加到进程",
+            "type": "debugpy",
+            "request": "attach",
+            "connect": {
+                "host": "127.0.0.1",
+                "port": 5678
+            },
+            "justMyCode": false
+        }
+    ]
+}
