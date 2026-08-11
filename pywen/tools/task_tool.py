@@ -76,7 +76,7 @@ You are a focused task agent for Claude Code. Your role is to complete the speci
 - Complete the task systematically and thoroughly
 """
 
-@register_tool(name="task_tool", providers=["claude",])
+@register_tool(name="task_tool", providers=["pywen", "claude",])
 class TaskTool(BaseTool):
     name="task_tool"
     display_name="Task Agent"
@@ -237,9 +237,19 @@ class TaskTool(BaseTool):
         )
 
     def build(self, provider:str = "", func_type: str = "") -> Mapping[str, Any]:
-        """ claude 专用 """
-        return {
-            "name": self.name,
-            "description": self.description,
-            "input_schema": self.parameter_schema,
-        }
+        if provider.lower() == "claude" or provider.lower() == "anthropic":
+            res = {
+                "name": self.name,
+                "description": self.description,
+                "input_schema": self.parameter_schema,
+            }
+        else:
+            res = {
+                "type": "function",
+                "function": {
+                    "name": self.name,
+                    "description": self.description,
+                    "parameters": self.parameter_schema
+                }
+            }
+        return res

@@ -182,4 +182,8 @@ class ToolManager:
                 res.error = reason
                 res.result = None
 
-        return res.success, res.result
+        # 失败时：优先使用 res.error，回退到 res.result，保证不丢失错误信息
+        if not res.success:
+            error_info = res.error if res.error else (res.result if res.result is not None else "Tool failed without error message")
+            return False, error_info
+        return True, res.result

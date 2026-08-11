@@ -331,7 +331,7 @@ class TodoStorage:
             logger.error(f"Error saving todos: {e}")
             raise
 
-@register_tool(name="todo_write", providers=["claude"]) 
+@register_tool(name="todo_write", providers=["pywen", "claude"]) 
 class TodoTool(BaseTool):
     agent_id = f"claude_code_{str(uuid.uuid4())[:8]}"
     name="todo_write"
@@ -469,9 +469,19 @@ class TodoTool(BaseTool):
         return "\n".join(lines)
 
     def build(self, provider:str = "", func_type: str = "") -> Mapping[str, Any]:
-        """ claude 专用 """
-        return {
-            "name": self.name,
-            "description": self.description,
-            "input_schema": self.parameter_schema,
-        }
+        if provider.lower() == "claude" or provider.lower() == "anthropic":
+            res = {
+                "name": self.name,
+                "description": self.description,
+                "input_schema": self.parameter_schema,
+            }
+        else:
+            res = {
+                "type": "function",
+                "function": {
+                    "name": self.name,
+                    "description": self.description,
+                    "parameters": self.parameter_schema
+                }
+            }
+        return res

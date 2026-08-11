@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import traceback
 from typing import Any, AsyncGenerator, Dict, Generator, List, Optional, cast
 
 from openai import AsyncOpenAI, OpenAI
@@ -138,51 +139,71 @@ class OpenAIAdapter():
     #chat 异步 流式
     async def _chat_stream_responses_async(self, messages, model, params) -> AsyncGenerator[ResponseEvent, None]:
         chat_msgs = _to_chat_messages(messages)
-        stream = await self._async.chat.completions.create(
-            model=model,
-            messages=chat_msgs,
-            stream=True,
-            **{k: v for k, v in params.items() if k not in ("model", "api")}
-        )
+        try:
+            stream = await self._async.chat.completions.create(
+                model=model,
+                messages=chat_msgs,
+                stream=True,
+                **{k: v for k, v in params.items() if k not in ("model", "api")}
+            )
+        except Exception as e:
+            tb = traceback.format_exc()
+            yield ResponseEvent.error(f"Create stream failed: {e}", {"traceback": tb})
+            return
         yield ResponseEvent.request_started({})
         tool_calls: dict[int, dict] = {}
         text_buffer: str = ""
-        async for chunk in stream:
-            delta = chunk.choices[0].delta
-            for tc_delta in delta.tool_calls or []:
-                idx = tc_delta.index
-                data = tool_calls.setdefault(
-                    idx, 
-                    {"call_id": "", "name": "", "arguments": "", "type": ""}
-                )
-                data["type"] = tc_delta.type or data["type"]
-                data["call_id"] = tc_delta.id or data["call_id"]
-                if tc_delta.function:
-                    data["name"] = tc_delta.function.name or data["name"]
-                    data["arguments"] += tc_delta.function.arguments  or ""
-                    yield ResponseEvent.tool_call_delta(data["call_id"], data["name"], tc_delta.function.arguments  or "", data["type"])
+        try:
+            async for chunk in stream:
+                if not chunk.choices:
+                    # 某些 API 会发送空 choices 的 chunk（例如仅用于 usage 或心跳）
+                    if chunk.usage:
+                        usage = {
+                            "input_tokens": getattr(chunk.usage, "prompt_tokens", 0) or 0,
+                            "output_tokens": getattr(chunk.usage, "completion_tokens", 0) or 0,
+                            "total_tokens": getattr(chunk.usage, "total_tokens", 0) or 0,
+                        }
+                        yield ResponseEvent.token_usage(usage)
+                    continue
+                choice = chunk.choices[0]
+                delta = choice.delta
+                for tc_delta in delta.tool_calls or []:
+                    idx = tc_delta.index
+                    data = tool_calls.setdefault(
+                        idx, 
+                        {"call_id": "", "name": "", "arguments": "", "type": ""}
+                    )
+                    data["type"] = tc_delta.type or data["type"]
+                    data["call_id"] = tc_delta.id or data["call_id"]
+                    if tc_delta.function:
+                        data["name"] = tc_delta.function.name or data["name"]
+                        data["arguments"] += tc_delta.function.arguments  or ""
+                        yield ResponseEvent.tool_call_delta(data["call_id"], data["name"], tc_delta.function.arguments  or "", data["type"])
 
-            if delta.content:
-                text_buffer += delta.content
-                yield ResponseEvent.assistant_delta(delta.content or "")
+                if delta.content:
+                    text_buffer += delta.content
+                    yield ResponseEvent.assistant_delta(delta.content or "")
 
-            finish_reason = chunk.choices[0].finish_reason
-            payload = {"content": text_buffer, "finish_reason": finish_reason, "usage": chunk.usage or {}}
-            if finish_reason == "tool_calls":
-                # tool_call中包含call_id, name, arguments, type
-                for tc in tool_calls.values():
-                    try:
-                        tc["arguments"] = json.loads(tc["arguments"])
-                    except Exception:
-                        tc["arguments"] = {}
-                payload["tool_calls"] = list(tool_calls.values())
-                yield ResponseEvent.tool_call_ready(list(tool_calls.values()))
-                usage = {
-                            "input_tokens": 0, 
-                            "output_tokens": 0, 
-                            "total_tokens": chunk.usage.total_tokens if chunk.usage and chunk.usage.total_tokens else 0,
-                         }
-                yield ResponseEvent.token_usage(usage)
-            if finish_reason is not None:
-                # 包含tool_calls信息, tool_call中包含call_id, name, arguments, type
-                yield ResponseEvent.response_finished(payload)
+                finish_reason = choice.finish_reason
+                payload = {"content": text_buffer, "finish_reason": finish_reason, "usage": chunk.usage or {}}
+                if finish_reason == "tool_calls":
+                    # tool_call中包含call_id, name, arguments, type
+                    for tc in tool_calls.values():
+                        try:
+                            tc["arguments"] = json.loads(tc["arguments"])
+                        except Exception:
+                            tc["arguments"] = {}
+                    payload["tool_calls"] = list(tool_calls.values())
+                    yield ResponseEvent.tool_call_ready(list(tool_calls.values()))
+                    usage = {
+                                "input_tokens": 0, 
+                                "output_tokens": 0, 
+                                "total_tokens": chunk.usage.total_tokens if chunk.usage and chunk.usage.total_tokens else 0,
+                             }
+                    yield ResponseEvent.token_usage(usage)
+                if finish_reason is not None:
+                    # 包含tool_calls信息, tool_call中包含call_id, name, arguments, type
+                    yield ResponseEvent.response_finished(payload)
+        except Exception as e:
+            tb = traceback.format_exc()
+            yield ResponseEvent.error(f"Stream processing error: {e}", {"traceback": tb})

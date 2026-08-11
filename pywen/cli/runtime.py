@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import traceback
 from enum import Enum
 from typing import Callable, Optional
 
@@ -173,7 +174,9 @@ class TurnRunner:
             self.cli.print("\n⚠️ Operation interrupted by user", "yellow")
             return RunOutcome(RunEndType.CANCELLED)
         except Exception as e:
+            tb = traceback.format_exc()
             self.cli.print(f"\nError: {e}", "red")
+            self.cli.print(f"Traceback:\n{tb}", "red dim")
             return RunOutcome(RunEndType.ERROR, e)
 
 class HeadlessRunner:

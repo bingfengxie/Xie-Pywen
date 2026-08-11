@@ -564,11 +564,15 @@ class EventRouter:
         elif event.type == Agent_Events.ERROR:
             # 兼容不同错误载荷：优先 message，其次 error，最后整体转字符串
             msg = ""
+            tb = ""
             if isinstance(data, dict):
                 msg = data.get("message") or data.get("error") or ""
+                tb = data.get("traceback", "")
             if not msg:
                 msg = str(data)
             self.p.print_text(f"❌ Error: {msg}", "red")
+            if tb:
+                self.p.print_text(f"Traceback:\n{tb}", "red dim")
             self.p.print_raw("")
         elif event.type == "trajectory_saved":
             if data.get('is_task_start', False):
@@ -583,11 +587,17 @@ class EventRouter:
         if "rejected by the user" in str(result):
             return
 
-        arguments = data.get('arguments', {})
+        arguments = data.get('arguments', data.get('args', {}))
         if data.get("success"):
             panel = self.renderer.render_success(tool_name, result, arguments)
         else:
-            error = data.get('error', 'Unknown error')
+            error = data.get('error')
+            if not error:
+                # 回退：result 字段中通常已经携带错误信息
+                if result is not None and str(result).strip():
+                    error = str(result)
+                else:
+                    error = "Unknown error"
             panel = self.renderer.render_error(tool_name, error)
         if panel is not None:
             self.p.print_raw(panel)

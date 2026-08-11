@@ -128,6 +128,33 @@ class CodexAgent(BaseAgent):
                     LLMMessage(role="user", content=summary)
             ]
             self.cli.set_current_tokens(used)
+
+    # Responses API格式 → Chat Completions兼容格式
+    @staticmethod
+    def openai_to_claude_tools(openai_tools):
+        claude_tools = []
+        for t in openai_tools:
+            if t.get("type") == "custom":
+                claude_tools.append({
+                    "type": "custom",
+                    "name": t["name"],
+                    "description": t["description"],
+                    "format": t.get("format", t.get("parameters", {})),
+                })
+            elif "function" in t:
+                # Already in Chat Completions format, keep as-is
+                claude_tools.append(t)
+            else:
+                # Responses API format → Chat Completions format
+                claude_tools.append({
+                    "type": "function",
+                    "function": {
+                        "name": t["name"],
+                        "description": t["description"],
+                        "parameters": t.get("parameters", {})
+                    }
+                })
+        return claude_tools
  
     async def run(self, user_message: str) -> AsyncGenerator[AgentEvent, None]:
 
@@ -155,7 +182,9 @@ class CodexAgent(BaseAgent):
 
         while self.turn_index < self.turn_cnt_max:
             messages:List[HistoryItem] = self.history.to_responses_input()
-            params = {"model": model_name, "api": agent_config.wire_api, "tools" : self.tools}
+            tools = self.openai_to_claude_tools(self.tools)
+            params = {"model": model_name, "api": agent_config.wire_api, "tools" : tools}
+            
             self.current_task = None
             for m in reversed(messages):
                 if m.get("role") == "user":

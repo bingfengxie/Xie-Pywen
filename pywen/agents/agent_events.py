@@ -73,7 +73,18 @@ class AgentEvent(Generic[T]):
 
     @staticmethod
     def tool_result(call_id: str, name:str, result: Any, success: bool, args: Any) -> AgentEvent:
-        data = {"call_id": call_id, "name": name, "result": result, "success": success,"args": args}
+        data = {
+            "call_id": call_id,
+            "name": name,
+            "result": result,
+            "success": success,
+            "args": args,
+            "arguments": args,  # 兼容 cli_console._display_tool_result 的读取键
+        }
+        if not success:
+            # 失败时把错误信息同时放入 error 键，方便 UI 渲染
+            error = result if isinstance(result, str) else (str(result) if result is not None else "")
+            data["error"] = error
         return AgentEvent(Agent_Events.TOOL_RESULT , data)
 
     @staticmethod
@@ -101,9 +112,11 @@ class AgentEvent(Generic[T]):
         return AgentEvent(Agent_Events.USER_DEFINED , item)
 
     @staticmethod
-    def error(message: str, code: Optional[int] = None) -> AgentEvent:
+    def error(message: str, code: Optional[int] = None, traceback: str | None = None) -> AgentEvent:
         # 同时填充 message 与 error 字段，兼容旧的消费端
-        data = {"message": message, "error": message, "code": None}
+        data: dict[str, Any] = {"message": message, "error": message, "code": None}
         if code is not None:
             data["code"] = code
+        if traceback is not None:
+            data["traceback"] = traceback
         return AgentEvent(Agent_Events.ERROR , data)

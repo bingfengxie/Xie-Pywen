@@ -464,12 +464,15 @@ def _apply_replacements(original_lines: List[str], reps: List[Tuple[int, int, Li
     out.extend(original_lines[cursor:])
     return out
 
-@register_tool(name = "apply_patch", providers=["codex"])
+@register_tool(name = "apply_patch", providers=["pywen", "codex"])
 class ApplyPatchTool(BaseTool):
     name = "apply_patch"
     display_name="Apply Patch"
-    description= CUSTOM_DESCRIPTION
-    parameter_schema= GRAMMAR_SCHEMA
+    # 默认 parameter_schema 用于 Chat Completions：必须是 type=object 的 JSON Schema
+    # （GRAMMAR_SCHEMA 仅用于 Codex 自定义格式）
+    description= FUNCTION_DESCRIPTION
+    parameter_schema= FUNCTION_SCHEMA
+    grammar_schema = GRAMMAR_SCHEMA
     risk_level=ToolRiskLevel.MEDIUM
 
     def get_risk_level(self, **kwargs) -> ToolRiskLevel:
@@ -570,19 +573,25 @@ class ApplyPatchTool(BaseTool):
             )
 
     def build(self, provider:str = "", func_type : str = "") -> Mapping[str, Any]:
-        """ codex专用 """
-        if func_type == "" or func_type.lower() == "custom"  or func_type.lower() == "freeform":
+        if provider.lower() == "claude" or provider.lower() == "anthropic":
             return {
-                    "type" : "custom",
-                    "name" : self.name,
-                    "description": self.description,
-                    "format": self.parameter_schema,
-                    }
-        return {
+                "name": self.name,
+                "description": FUNCTION_DESCRIPTION,
+                "input_schema": FUNCTION_SCHEMA,
+            }
+        elif provider.lower() == "codex" and (func_type == "" or func_type.lower() == "custom" or func_type.lower() == "freeform"):
+            return {
+                "type": "custom",
+                "name": self.name,
+                "description": CUSTOM_DESCRIPTION,
+                "format": self.grammar_schema,
+            }
+        else:
+            return {
                 "type": "function",
                 "function": {
                     "name": self.name,
-                    "description": self.description,
-                    "parameters": self.parameter_schema
+                    "description": FUNCTION_DESCRIPTION,
+                    "parameters": FUNCTION_SCHEMA
                 },
             }

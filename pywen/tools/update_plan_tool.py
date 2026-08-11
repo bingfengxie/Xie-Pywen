@@ -107,11 +107,16 @@ class UpdatePlanTool(BaseTool):
         return ToolCallResult(call_id="", result=md, metadata={"payload": payload})
 
     def build(self, provider:str = "", func_type: str = "") -> Mapping[str, Any]:
-        """ codex专用 """
-        return {
-                "type" : "function",
-                "name" : self.name,
+        if provider.lower() == "claude" or provider.lower() == "anthropic":
+            return {
+                "name": self.name,
                 "description": self.description,
-                "strict": False,
+                "input_schema": self.parameter_schema,
+            }
+        else:
+            return {
+                "type": "function",
+                "name": self.name,
+                "description": self.description,
                 "parameters": self.parameter_schema,
-                }
+            }

@@ -25,7 +25,7 @@ and assess which change(s) are likely to be simplest and most effective
 The tool simply logs your thought process for better transparency and does not execute any code or make changes.
 """
 
-@register_tool(name="think_tool", providers=["claude"]) 
+@register_tool(name="think_tool", providers=["pywen", "claude"]) 
 class ThinkTool(BaseTool):
     name="think_tool"
     display_name="Think"
@@ -90,9 +90,19 @@ class ThinkTool(BaseTool):
         return self._thoughts_log[-count:] if self._thoughts_log else []
 
     def build(self, provider:str = "", func_type: str = "") -> Mapping[str, Any]:
-        """ claude 专用 """
-        return {
-            "name": self.name,
-            "description": self.description,
-            "input_schema": self.parameter_schema,
-        }
+        if provider.lower() == "claude" or provider.lower() == "anthropic":
+            res = {
+                "name": self.name,
+                "description": self.description,
+                "input_schema": self.parameter_schema,
+            }
+        else:
+            res = {
+                "type": "function",
+                "function": {
+                    "name": self.name,
+                    "description": self.description,
+                    "parameters": self.parameter_schema
+                }
+            }
+        return res

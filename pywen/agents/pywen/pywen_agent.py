@@ -4,6 +4,7 @@ import os
 import platform
 import shutil
 import subprocess
+import traceback
 from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Mapping
 
@@ -62,9 +63,29 @@ class PywenAgent(BaseAgent):
         )
         env_prompt = self._build_env_prompt()
         project_prompt = self.config_mgr.get_project_prompt()
-        self.conversation_history.append(LLMMessage(role="user", content=project_prompt))
-        self.conversation_history.append(LLMMessage(role="user", content= env_prompt + cwd_prompt))
-        self.conversation_history.append(LLMMessage(role="user", content= self.skills_prompt))
+
+        # 将项目提示、环境信息、技能提示合并，再与初始化时写入的 core system prompt 合并为
+        # 一条 SYSTEM 消息，避免多条 system/user 连续消息破坏 Chat Completions API 约定
+        system_parts = []
+        # 1) 初始化阶段写入的 core system prompt
+        if self.conversation_history and self.conversation_history[0].role == "system":
+            core = self.conversation_history[0].content or ""
+            if core:
+                system_parts.append(core)
+            # 先清理掉旧的单条 system，后续统一写入
+            self.conversation_history = self.conversation_history[1:]
+        # 2) 运行时动态信息
+        if project_prompt:
+            system_parts.append(project_prompt)
+        system_parts.append(env_prompt + "\n" + cwd_prompt)
+        if self.skills_prompt:
+            system_parts.append(self.skills_prompt)
+        combined_system = "\n\n---\n\n".join(p for p in system_parts if p)
+        if combined_system:
+            self.conversation_history.insert(
+                0, LLMMessage(role="system", content=combined_system)
+            )
+        # 用户实际的输入：单独一条 user 消息
         self.conversation_history.append(LLMMessage(role="user", content=user_message))
 
         while self.current_turn_index < self.max_turns:
@@ -76,6 +97,8 @@ class PywenAgent(BaseAgent):
         trajectory_msg = self.conversation_history.copy()
         tools = [tool.build("pywen") for tool in self.tool_mgr.list_for_provider("pywen")]
         completed_resp : LLMResponse = LLMResponse(content = "")
+        assistant_text_buffer: str = ""
+        tool_calls_pending: list | None = None
 
         tokens_used = sum(self.approx_token_count(m.content or "") for m in self.conversation_history)
         self.cli.set_current_tokens(tokens_used)
@@ -83,6 +106,7 @@ class PywenAgent(BaseAgent):
             if event.type == LLM_Events.REQUEST_STARTED:
                 yield AgentEvent.llm_stream_start()
             elif event.type == LLM_Events.ASSISTANT_DELTA:
+                assistant_text_buffer += str(event.data)
                 yield AgentEvent.text_delta(str(event.data))
             elif event.type == LLM_Events.TOOL_CALL_DELTA:
                 tc_data = event.data
@@ -90,23 +114,18 @@ class PywenAgent(BaseAgent):
                     continue
             elif event.type == LLM_Events.TOOL_CALL_READY:
                 # 返回内容是tool_calls 字典列表
-                # 1. 填充assistant LLMMessage
+                # 先缓存，等 RESPONSE_FINISHED 时与文本内容一起写入 assistant 消息
                 tool_calls = event.data or {}
-                tc_list = [ToolCall.from_raw(tc) for tc in tool_calls]
-                assistant_msg = LLMMessage(
-                    role="assistant",
-                    tool_calls = tc_list,
-                    content = "",
-                )
-                self.conversation_history.append(assistant_msg)
-                # 2. 执行工具调用，拿到结果，填充tool LLMMessage
-                async for tc_event in self._process_tool_calls(tc_list):
-                    yield tc_event
+                tool_calls_pending = [ToolCall.from_raw(tc) for tc in tool_calls]
             elif event.type == LLM_Events.TOKEN_USAGE:
                 # 更新 token 使用统计
                 usage = event.data or {}
                 total = usage.get("total_tokens", 0)
                 yield AgentEvent.turn_token_usage(total)
+            elif event.type == LLM_Events.ERROR:
+                # 将 LLM 层的错误向上传递，包含 traceback 信息
+                yield AgentEvent.error(str(event.data or "Unknown LLM error"),
+                                       traceback=(event.data.get("traceback") if isinstance(event.data, dict) else None))
             elif event.type == LLM_Events.RESPONSE_FINISHED:
                 self.current_turn_index += 1
                 if not event.data:
@@ -114,6 +133,39 @@ class PywenAgent(BaseAgent):
                # 处理结束状态
                 finish_reason = event.data.get("finish_reason")
                 completed_resp = LLMResponse.from_raw(event.data or {})
+                # 如果流式文本 buffer 为空，则使用 response_finished 中汇总的 content 作为兜底
+                text_content = assistant_text_buffer or (completed_resp.content if completed_resp else "")
+
+                # 1) 有 tool_calls：保存 assistant 消息（含文本）→ 执行工具 → 追加 tool 结果
+                if tool_calls_pending:
+                    tc_list = tool_calls_pending
+                    # 当有 tool_calls 时，content 不应为空字符串：若无文字则置 None（API 语义）
+                    assistant_msg = LLMMessage(
+                        role="assistant",
+                        tool_calls = tc_list,
+                        content = text_content if text_content else None,
+                    )
+                    self.conversation_history.append(assistant_msg)
+                    self.trajectory_recorder.record_llm_interaction(
+                        messages= trajectory_msg,
+                        response= completed_resp, 
+                        provider=self.config_mgr.get_active_agent().provider or "",
+                        model=self.config_mgr.get_active_model_name() or "",
+                        tools=tools,
+                        agent_name=self.type,
+                    )
+                    # 执行工具调用，拿到结果，填充tool LLMMessage
+                    async for tc_event in self._process_tool_calls(tc_list):
+                        yield tc_event
+                    # 本轮结束（不触发 task_complete），while 循环进入下 turn
+                    return
+
+                # 2) 无 tool_calls：仅保存 assistant 文本消息
+                if text_content is not None and str(text_content).strip() != "":
+                    self.conversation_history.append(
+                        LLMMessage(role="assistant", content=text_content)
+                    )
+
                 self.trajectory_recorder.record_llm_interaction(
                     messages= trajectory_msg,
                     response= completed_resp, 
@@ -134,9 +186,13 @@ class PywenAgent(BaseAgent):
             return data
     
         if role == "assistant":
-            if msg.content is not None:
+            has_tool_calls = bool(msg.tool_calls)
+            if msg.content is not None and str(msg.content) != "":
                 data["content"] = msg.content
-            if msg.tool_calls:
+            elif not has_tool_calls:
+                # 纯文本 assistant 必须带 content，即使为空串（不发送 content=null）
+                data["content"] = msg.content or ""
+            if has_tool_calls:
                 converted_tool_calls = []
                 for tc in msg.tool_calls:
                     converted_tool_calls.append({
@@ -148,13 +204,14 @@ class PywenAgent(BaseAgent):
                         },
                     })
                 data["tool_calls"] = converted_tool_calls
-                return data
+            return data
 
         if role == "tool":
             if not msg.tool_call_id:
                 raise ValueError("Tool message must have tool_call_id")
             data["tool_call_id"] = msg.tool_call_id
-            data["content"] = msg.content
+            # tool 消息 content 必须为字符串，不能为 None
+            data["content"] = str(msg.content) if msg.content is not None else ""
             return data
     
         raise ValueError(f"Unsupported role for OpenAI messages: {role!r}")
