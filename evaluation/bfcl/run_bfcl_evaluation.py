@@ -26,11 +26,17 @@ def create_llm_client(config_path: Optional[str] = None):
             self.permission_mode = "yolo"
 
     args = Args()
-    config = cfg_mgr.resolve_effective_config(args)
-    llm_client = LLMClient(config.active_model)
-    model = config.active_model.model
+    # 先完成配置合并与必填项校验（退出码由 ConfigManager 处理）
+    cfg_mgr.resolve_effective_config(args)
 
-    return llm_client, model
+    # 通过 ConfigManager 正式 API 获取活动配置：
+    #   get_active_agent() -> AgentConfig (LLMClient 构造所需，含 provider/wire_api/model)
+    #   get_active_model_name() -> str (模型名字符串)
+    active_agent = cfg_mgr.get_active_agent(args)
+    model_name = cfg_mgr.get_active_model_name(args)
+
+    llm_client = LLMClient(active_agent)
+    return llm_client, model_name
 
 
 def run_bfcl_evaluation(

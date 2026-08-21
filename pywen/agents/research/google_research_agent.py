@@ -12,9 +12,7 @@ from pywen.agents.research.research_prompts import (
     web_fetch_executor_instructions,
     web_search_executor_instructions,
 )
-from pywen.hooks.manager import HookManager
 from pywen.llm.llm_basics import LLMMessage, LLMResponse, ToolCallResult
-from pywen.llm.llm_client import LLMClient
 
 
 def _extract_json(content: str) -> str:
@@ -27,15 +25,26 @@ def _extract_json(content: str) -> str:
 
 class GeminiResearchDemo(BaseAgent):
     """Research agent specialized for multi-step research tasks."""
-    
-    def __init__(self, config, tool_mgr, hook_mgr: HookManager):
-        super().__init__(config, tool_mgr, hook_mgr)
+
+    # ------------------------------------------------------------------
+    # 便捷属性：通过 ConfigManager 正式 API 获取活动模型的 provider / 模型名
+    # 避免在多处重复写 config.active_model（该字段从未存在于 AppConfig）
+    # ------------------------------------------------------------------
+    @property
+    def _provider(self) -> str:
+        return self.config_mgr.get_active_agent().provider or "openai"
+
+    @property
+    def _model_name(self) -> str:
+        return self.config_mgr.get_active_model_name()
+
+    def __init__(self, config_mgr, cli, tool_mgr):
+        # 匹配 BaseAgent 的标准签名：(config_mgr, cli, tool_mgr)
+        # 注意：BaseAgent.__init__ 内部已正确创建 self.llm_client，无需重复创建
+        super().__init__(config_mgr, cli, tool_mgr)
 
         self.type = "GeminiResearchDemo"
 
-        # Create LLM client using active model config
-        self.llm_client = LLMClient(config.active_model)
-        
         # Research state
         self.research_state = {
             "topic": "",
@@ -152,8 +161,8 @@ Follow the research process step by step and use the appropriate prompts for eac
         # Start trajectory recording
         self.trajectory_recorder.start_recording(
             task=user_message,
-            provider=self.config.active_model.provider or "openai",
-            model=self.config.active_model.model,
+            provider=self._provider or "openai",
+            model=self._model_name,
             max_steps=None
         )
         self.conversation_history.append(LLMMessage(role="user", content=user_message))
@@ -231,11 +240,11 @@ Follow the research process step by step and use the appropriate prompts for eac
                 messages=self.conversation_history,
                 response=LLMResponse(
                     content=final_response.content,
-                    model=self.config.active_model.model,
+                    model=self._model_name,
                     usage=final_response.usage,
                     tool_calls=None,
                 ),
-                provider=self.config.active_model.provider or "openai",
+                provider=self._provider or "openai",
                 model="answer_generator",
                 current_task=self.research_state['topic'],
             )
@@ -262,11 +271,11 @@ Follow the research process step by step and use the appropriate prompts for eac
             messages= self.conversation_history,
             response=LLMResponse(
                 content=json_content,
-                model=self.config.active_model.model,
+                model=self._model_name,
                 usage=query_response.usage,
                 tool_calls=None,
             ),
-            provider=self.config.active_model.provider or "openai",
+            provider=self._provider or "openai",
             model="query_generator",
             current_task=user_message,
         )
@@ -310,11 +319,11 @@ Follow the research process step by step and use the appropriate prompts for eac
             messages= self.conversation_history,
             response=LLMResponse(
                 content=search_response.content,
-                model=self.config.active_model.model,
+                model=self._model_name,
                 usage=search_response.usage,
                 tool_calls=search_response.tool_calls,
             ),
-            provider=self.config.active_model.provider or "openai",
+            provider=self._provider or "openai",
             model="web_searcher_generator",
             current_task=self.research_state['topic'],
         )
@@ -374,11 +383,11 @@ Follow the research process step by step and use the appropriate prompts for eac
                     messages= self.conversation_history,
                     response=LLMResponse(
                         content="No search results to fetch content from.",
-                        model=self.config.active_model.model,
+                        model=self._model_name,
                         usage=None,
                         tool_calls=None,
                     ),
-                    provider=self.config.active_model.provider or "openai",
+                    provider=self._provider or "openai",
                     model="web_fetcher_generator",
                     current_task=self.research_state['topic'],
                 )
@@ -389,11 +398,11 @@ Follow the research process step by step and use the appropriate prompts for eac
             messages= self.conversation_history,
             response=LLMResponse(
                 content=fetch_response.content,
-                model=self.config.active_model.model,
+                model=self._model_name,
                 usage=search_response.usage,
                 tool_calls=fetch_response.tool_calls,
             ),
-            provider=self.config.active_model.provider or "openai",
+            provider=self._provider or "openai",
             model="web_fetcher_generator",
             current_task=self.research_state['topic'],
         )
@@ -427,11 +436,11 @@ Follow the research process step by step and use the appropriate prompts for eac
                 messages=self.conversation_history,
                 response=LLMResponse(
                     content=final_response.content,
-                    model=self.config.active_model.model,
+                    model=self._model_name,
                     usage=final_response.usage,
                     tool_calls=None,
                 ),
-                provider=self.config.active_model.provider or "openai",
+                provider=self._provider or "openai",
                 model="summary_generator",
                 current_task=self.research_state['topic'],
             )

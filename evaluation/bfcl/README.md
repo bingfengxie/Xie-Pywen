@@ -5,10 +5,13 @@
 ## 一、先决条件
 
 * 操作系统：Linux / macOS / Windows
-* Python ≥ 3.11
-* Git（用于自动下载数据集）
-* 已准备好 **Pywen 配置文件** `pywen_config.yaml`
 
+* Python ≥ 3.11
+
+* Git（用于自动下载数据集）
+
+* 已准备好 **Pywen 配置文件** `pywen_config.yaml`
+  
   运行时通过 `--config` 指向自定义路径，比如自己的 `~/.pywen/pywen_config.yaml`
 
 ---
@@ -26,6 +29,7 @@ pip install -e ".[evaluation]"
 ```
 
 可选依赖包括：
+
 - `datasets`：HuggingFace datasets（用于加载数据集）
 - `tqdm`：进度条显示
 
@@ -88,35 +92,35 @@ done
 
 ## 五、参数说明
 
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `--category` | `simple_python` | 评估类别（见下表） |
-| `--samples` | `5` | 评估样本数（`0` 表示全部） |
-| `--data-dir` | - | BFCL 数据目录路径（默认自动下载） |
-| `--config` | `~/.pywen/pywen_config.yaml` | Pywen 配置文件路径 |
-| `--output-dir` | `evaluation/bfcl/results` | 输出目录路径 |
+| 参数             | 默认值                          | 说明                  |
+| -------------- | ---------------------------- | ------------------- |
+| `--category`   | `simple_python`              | 评估类别（见下表）           |
+| `--samples`    | `5`                          | 评估样本数（`0` 表示全部）     |
+| `--data-dir`   | -                            | BFCL 数据目录路径（默认自动下载） |
+| `--config`     | `~/.pywen/pywen_config.yaml` | Pywen 配置文件路径        |
+| `--output-dir` | `evaluation/bfcl/results`    | 输出目录路径              |
 
 ### 支持的评估类别
 
-| 类别 | 说明 |
-|------|------|
-| `simple_python` | 简单的 Python 函数调用 |
-| `multiple` | 多函数调用场景 |
-| `parallel` | 并行函数调用 |
-| `parallel_multiple` | 并行多函数调用 |
-| `java` | Java 函数调用 |
-| `javascript` | JavaScript 函数调用 |
-| `live_simple` | 实时 API 简单调用 |
-| `live_multiple` | 实时 API 多函数调用 |
-| `live_parallel` | 实时 API 并行调用 |
-| `live_parallel_multiple` | 实时 API 并行多函数调用 |
-| `live_relevance` | 实时 API 相关函数调用 |
-| `live_irrelevance` | 实时 API 无关函数调用 |
-| `irrelevance` | 无关函数调用 |
-| `multi_turn_base` | 多轮对话基础场景 |
-| `multi_turn_miss_func` | 多轮对话缺失函数 |
-| `multi_turn_miss_param` | 多轮对话缺失参数 |
-| `multi_turn_long_context` | 多轮对话长上下文 |
+| 类别                        | 说明              |
+| ------------------------- | --------------- |
+| `simple_python`           | 简单的 Python 函数调用 |
+| `multiple`                | 多函数调用场景         |
+| `parallel`                | 并行函数调用          |
+| `parallel_multiple`       | 并行多函数调用         |
+| `java`                    | Java 函数调用       |
+| `javascript`              | JavaScript 函数调用 |
+| `live_simple`             | 实时 API 简单调用     |
+| `live_multiple`           | 实时 API 多函数调用    |
+| `live_parallel`           | 实时 API 并行调用     |
+| `live_parallel_multiple`  | 实时 API 并行多函数调用  |
+| `live_relevance`          | 实时 API 相关函数调用   |
+| `live_irrelevance`        | 实时 API 无关函数调用   |
+| `irrelevance`             | 无关函数调用          |
+| `multi_turn_base`         | 多轮对话基础场景        |
+| `multi_turn_miss_func`    | 多轮对话缺失函数        |
+| `multi_turn_miss_param`   | 多轮对话缺失参数        |
+| `multi_turn_long_context` | 多轮对话长上下文        |
 
 ---
 
@@ -177,12 +181,13 @@ done
 
 评估器支持两种评估模式：
 
-| 模式 | 说明 | 适用场景 |
-|------|------|----------|
-| `ast` | 使用 Python AST 解析和比较函数调用 | 默认模式，能处理不同格式的等价调用 |
-| `exact` | 直接比较输出字符串 | 需要完全匹配的场景 |
+| 模式      | 说明                      | 适用场景              |
+| ------- | ----------------------- | ----------------- |
+| `ast`   | 使用 Python AST 解析和比较函数调用 | 默认模式，能处理不同格式的等价调用 |
+| `exact` | 直接比较输出字符串               | 需要完全匹配的场景         |
 
 默认使用 AST 匹配模式，能够处理：
+
 - 不同格式的函数调用（代码块、JSON、纯文本）
 - 参数顺序不同的等价调用
 - 带命名参数的调用
@@ -240,11 +245,15 @@ from pywen.llm.llm_client import LLMClient
 from pywen.config.manager import ConfigManager
 
 # 创建 LLM 客户端
-config = ConfigManager().resolve_effective_config(None)
-llm_client = LLMClient(config.active_model)
+cfg_mgr = ConfigManager()
+cfg_mgr.resolve_effective_config(None)
+# 通过 ConfigManager 正式 API 获取活动配置
+active_agent = cfg_mgr.get_active_agent()   # AgentConfig，含 provider / wire_api / model
+model_name = cfg_mgr.get_active_model_name()  # 模型名字符串
+llm_client = LLMClient(active_agent)
 
 # 创建适配器
-adapter = create_bfcl_adapter(llm_client, config.active_model.model)
+adapter = create_bfcl_adapter(llm_client, model_name)
 
 # 加载数据集
 dataset = BFCLDataset(category="simple_python", auto_download=True)
@@ -276,6 +285,7 @@ git sparse-checkout set berkeley-function-call-leaderboard/bfcl_eval/data
 ### Q: 评估结果不准确怎么办？
 
 A: 
+
 1. 检查模型配置是否正确（`--config` 参数）
 2. 尝试不同的评估模式（AST vs 精确匹配）
 3. 查看详细结果 JSON 中的 `model_output` 和 `expected` 字段
