@@ -14,7 +14,7 @@ WORKDIR /opt/Pywen
 
 COPY pyproject.toml uv.lock .python-version README.md README_ch.md ./
 COPY pywen ./pywen
-COPY pywen_config.example.yaml ./
+COPY pywen/config/pywen_config.example.yaml ./
 
 RUN uv --version && uv sync --all-extras --frozen \
  && .venv/bin/python -V \
