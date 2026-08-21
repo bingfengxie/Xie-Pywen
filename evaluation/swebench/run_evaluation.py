@@ -127,7 +127,30 @@ class DockerOps:
             bio.write(chunk)
         bio.seek(0)
         with tarfile.open(fileobj=bio, mode="r|*") as tar:
-            tar.extractall(path=dst)
+            # 缓存目录最终会以只读方式挂载回 Linux 容器作为 /opt/Pywen 使用，
+            # 因此所有符号链接（包括 venv 的绝对链接 bin/python → /root/.local/share/uv/.../python3.12）
+            # 必须原样保留，挂载回容器后才能正确解析。
+            #
+            # filter="fully_trusted"：不做任何安全过滤，保留所有原链接（含绝对链接）。
+            #   - 绝对链接不会被拒绝（避免 data_filter 的 AbsoluteLinkError）
+            #   - 同时满足 Python 3.14 强制 filter 参数的要求
+            #
+            # 逐个提取并跳过 [Errno 62] Too many levels of symbolic links：
+            #   - 个别 terminfo 等深层相对链接 macOS 文件系统无法创建
+            #   - 这些是 ncurses 终端库条目，pywen 运行不依赖，可安全跳过
+            for member in tar:
+                try:
+                    tar.extract(member, path=dst, filter="fully_trusted")
+                except TypeError:
+                    # Python < 3.12 无 filter 参数，退回原行为
+                    try:
+                        tar.extract(member, path=dst)
+                    except OSError as e:
+                        if e.errno != 62:
+                            raise
+                except OSError as e:
+                    if e.errno != 62:
+                        raise
 
 @dataclass
 class BenchmarkConfig:
