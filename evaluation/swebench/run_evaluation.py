@@ -7,7 +7,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, cast
+from typing import Any, Callable, Optional, cast
 
 from datasets import load_dataset
 from docker import DockerClient, from_env
@@ -30,6 +30,16 @@ RESULTS_DIRNAME = "results"
 
 class DockerOps:
     """ docker 操作的统一封装,增加错误处理机制 """
+
+    # 国内可用的 Docker Hub 镜像代理（支持动态转发拉取，即使未缓存的镜像也可拉取）
+    # 仅在 ghcr.io / Docker Hub 都失败时作为兜底方案
+    DOCKER_MIRRORS = [
+        "docker.m.daocloud.io",
+        "docker.xuanyuan.me",
+        "hub.rat.dev",
+        "docker.1ms.run",
+    ]
+
     def __init__(self):
         self.client: DockerClient = from_env()
 
@@ -40,15 +50,95 @@ class DockerOps:
         except ImageNotFound:
             return False
 
-    def pull_image(self, name: str) -> None:
+    def pull_image(self, name: str, fallback_name: Optional[str] = None) -> None:
+        """
+        拉取 Docker 镜像。
+
+        策略：
+        0. 先检查 fallback_name 是否已存在于本地（如 Docker Hub 版），存在则直接 retag
+        1. 如果 name 含第三方 registry 前缀（如 ghcr.io），优先从该 registry 拉取
+        2. 若失败且有 fallback_name（Docker Hub 名），尝试从 Docker Hub + 国内镜像拉取
+        3. Fallback 拉取成功后，会将镜像重新 tag 回 name，保证后续代码一致性
+        """
         last_err = None
-        for _ in range(3):
+        is_third_party = "/" in name and name.split("/")[0] not in ("swebench", "library", None)
+
+        # 0. 如果有 fallback_name 且已存在于本地，直接 retag（跳过网络请求）
+        if fallback_name and self.image_exists(fallback_name) and not self.image_exists(name):
+            img = self.client.images.get(fallback_name)
+            img.tag(name)
+            print(f"   ✅ 本地已有 {fallback_name}，已 tag 为: {name}")
+            return
+
+        # 主路径：从第三方 registry（ghcr.io 等）拉取
+        if is_third_party:
             try:
-                self.client.images.pull(name)
+                registry = name.split("/")[0]
+                print(f"   从 {registry} 拉取: {name}")
+                last_status = ""
+                for chunk in self.client.api.pull(name, stream=True, decode=True):
+                    if "status" in chunk:
+                        line = f"   [{registry}] {chunk['status']}"
+                        if line != last_status:
+                            print(line)
+                            last_status = line
+                print(f"   ✅ 拉取成功: {name}")
                 return
             except Exception as e:
                 last_err = e
-        raise RuntimeError(f"Failed to pull image {name}: {last_err}")
+                print(f"   ⚠️  {registry} 拉取失败: {e}")
+                if not fallback_name:
+                    raise RuntimeError(f"Failed to pull {name} from {registry}: {e}")
+                print(f"   尝试 Docker Hub fallback: {fallback_name}")
+                dh_name = fallback_name
+                need_tag_back = True
+        else:
+            dh_name = name
+            need_tag_back = False
+
+        # Fallback: 从 Docker Hub 拉取
+        try:
+            self.client.images.pull(dh_name)
+            if need_tag_back:
+                self.client.images.get(dh_name).tag(name)
+                print(f"   ✅ Docker Hub fallback 成功，已 tag 为: {name}")
+            return
+        except Exception as e:
+            last_err = e
+
+        # 国内镜像代理动态转发（作为最后兜底）
+        for mirror in self.DOCKER_MIRRORS:
+            try:
+                repo, _, tag = dh_name.rpartition(":")
+                tag = tag or "latest"
+
+                print(f"   Docker Hub 直连失败，尝试镜像源 {mirror} ...")
+                last_status = ""
+                for chunk in self.client.api.pull(repo, tag=tag, registry=mirror, stream=True, decode=True):
+                    if "status" in chunk:
+                        status = chunk["status"]
+                        progress = chunk.get("progress", "")
+                        line = f"   [{mirror}] {status}{' ' + progress if progress else ''}"
+                        if line != last_status:
+                            print(line)
+                            last_status = line
+
+                mirrored_name = f"{mirror}/{repo}:{tag}"
+                img = self.client.images.get(mirrored_name)
+                img.tag(dh_name)
+                if need_tag_back:
+                    img.tag(name)
+                print(f"   ✅ 镜像 {dh_name} 拉取成功（通过 {mirror}）")
+                return
+            except Exception as e:
+                last_err = e
+                print(f"   ⚠️  镜像源 {mirror} 失败: {e}")
+                continue
+
+        raise RuntimeError(
+            f"Failed to pull image {name}: {last_err}\n"
+            f"Tried Epoch AI (ghcr.io) + Docker Hub + mirrors: {self.DOCKER_MIRRORS}"
+        )
 
     def build_image(self, tag: str, dockerfile: Path, context: Path) -> None:
         try:
@@ -156,7 +246,8 @@ class DockerOps:
 class BenchmarkConfig:
     valid_datasets: list[str]
     load_dataset: Callable[[str], Any]
-    image_name: Callable[[str], str]
+    image_name: Callable[[str], str]          # 镜像全名（用于 pull / run，Epoch AI 或 Docker Hub）
+    image_name_dockerhub: Callable[[str], str] # 仅 Docker Hub 原始命名（fallback 用）
     problem_statement: Callable[[dict, Path], Any]
     working_dir: Callable[[str], str]
     evaluate_harness: Callable[..., list[str]]
@@ -171,7 +262,10 @@ BENCHMARK_CONFIG: dict[str, BenchmarkConfig] = {
     "SWE-bench": BenchmarkConfig(
         valid_datasets=["SWE-bench", "SWE-bench_Lite", "SWE-bench_Verified"],
         load_dataset=lambda dataset_name: load_dataset(f"princeton-nlp/{dataset_name}", split="test"),
-        image_name=lambda instance_id: f"swebench/sweb.eval.x86_64.{instance_id.lower()}:latest".replace("__", "_1776_"),
+        # Epoch AI 在 ghcr.io 上维护的公共镜像仓库（2290/2294 = 99.8% 覆盖率，大小仅 67GB）
+        image_name=lambda instance_id: f"ghcr.io/epoch-research/swe-bench.eval.x86_64.{instance_id.lower()}:latest",
+        # Docker Hub 原始命名（Epoch AI 上没有时的 fallback，同时用于本地缓存匹配）
+        image_name_dockerhub=lambda instance_id: f"swebench/sweb.eval.x86_64.{instance_id.lower().replace('__', '_1776_')}:latest",
         problem_statement=lambda instance, instance_dir: _write_problem_statement(instance_dir, instance.get("problem_statement", "")),
         working_dir=lambda instance_id: "/testbed/",
         evaluate_harness=lambda dataset_name, task_results_dir, task_id, max_workers: [
@@ -304,11 +398,18 @@ class BenchmarkEvaluation:
 
     
     def pull_images(self):
-        names = {self.config.image_name(iid) for iid in self.instance_ids}
-        print(f"Preparing {len(names)} SWE images ...")
-        for name in tqdm(sorted(names), desc="Pull SWE images"):
-            if not self.ops.image_exists(name):
-                self.ops.pull_image(name)
+        # 构建拉取映射：Epoch AI 名为 key，Docker Hub 名为 fallback
+        tasks = {}
+        for iid in self.instance_ids:
+            epoch_name = self.config.image_name(iid)
+            dh_name = self.config.image_name_dockerhub(iid)
+            if epoch_name not in tasks:
+                tasks[epoch_name] = dh_name  # fallback: Docker Hub 名
+
+        print(f"Preparing {len(tasks)} SWE images ...")
+        for epoch_name, dh_name in tqdm(tasks.items(), desc="Pull SWE images"):
+            if not self.ops.image_exists(epoch_name):
+                self.ops.pull_image(epoch_name, fallback_name=dh_name)
 
     def _is_instance_completed(self, instance_id: str) -> bool:
         """检查实例是否已完成（存在 patch 或 run.log）"""
@@ -336,9 +437,10 @@ class BenchmarkEvaluation:
             return
     
         image_name = self.config.image_name(instance_id)
+        image_dh_name = self.config.image_name_dockerhub(instance_id)
         if not ops.image_exists(image_name):
             print(f"Pulling {image_name} ...")
-            ops.pull_image(image_name)
+            ops.pull_image(image_name, fallback_name=image_dh_name)
     
         instance_res_dir = self.task_results_dir / instance_id
         instance_res_dir.mkdir(parents=True, exist_ok=True)
