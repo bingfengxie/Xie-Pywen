@@ -93,7 +93,7 @@ docker build --no-cache -f Dockerfile.pywen-agent -t pywen/agent:0.1 .
 cd Pywen
 
 # 跑 2 个实例试试
-python evaluation/run_evaluation.py \
+python evaluation/swebench/run_evaluation.py \
   --config ~/.pywen/pywen_config.yaml \
   --limit 2 \
   --mode e2e
@@ -102,7 +102,7 @@ python evaluation/run_evaluation.py \
 ### 2）跑指定实例
 
 ```bash
-python evaluation/run_evaluation.py \
+python evaluation/swebench/run_evaluation.py \
   --config ~/.pywen/pywen_config.yaml \
   --instance-ids django__django-11001 astropy__astropy-12907
 ```
@@ -110,7 +110,7 @@ python evaluation/run_evaluation.py \
 ### 3）跑 50 个实例（并行）
 
 ```bash
-python evaluation/run_evaluation.py \
+python evaluation/swebench/run_evaluation.py \
   --config ~/.pywen/pywen_config.yaml \
   --limit 50 \
   --max-workers 4 \
@@ -148,13 +148,13 @@ python evaluation/run_evaluation.py \
 
 ```bash
 # 第一次运行（假设跑了 30 个后中断）
-python evaluation/run_evaluation.py --limit 100
+python evaluation/swebench/run_evaluation.py --limit 100
 
 # 再次运行，会自动跳过已完成的 30 个，继续剩余 70 个
-python evaluation/run_evaluation.py --limit 100
+python evaluation/swebench/run_evaluation.py --limit 100
 
 # 如果想强制重跑所有（忽略已有结果）
-python evaluation/run_evaluation.py --limit 100 --force
+python evaluation/swebench/run_evaluation.py --limit 100 --force
 ```
 
 ---
