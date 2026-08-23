@@ -580,10 +580,20 @@ class BenchmarkEvaluation:
             prompt = (
                 "You are tasked with resolving a GitHub issue in this repository.\n"
                 "The repository is checked out at /testbed.\n\n"
-                "IMPORTANT: You must analyze the issue, locate the relevant code files, make the necessary changes to fix the bug, "
-                "and verify your solution. Do not just acknowledge the task - you must actually implement the fix.\n\n"
+                "IMPORTANT INSTRUCTIONS:\n"
+                "1. ONLY modify source code files. DO NOT add, edit, or rename test files; "
+                "the evaluation harness will inject official tests separately and will IGNORE yours.\n"
+                "2. Make the MINIMAL change that fixes the issue. Prefer a one-line / one-function fix "
+                "over a multi-function refactor. Do not introduce new abstractions or recursive helpers.\n"
+                "3. Locate the ROOT CAUSE function, not the symptom. Before editing, write a minimal "
+                "reproduction script from the issue's example code to confirm the bug, then trace it "
+                "to the exact line that produces the wrong behavior.\n"
+                "4. After your fix, run the reproduction script (and the relevant existing tests via "
+                "`pytest <test_file> -x -q`) to verify the fix works. Iterate until it passes.\n"
+                "5. Your final output must be a clean git diff applicable via `git apply`.\n\n"
+                "Do not just acknowledge the task - you must actually implement the fix.\n\n"
                 f"Issue Description:\n{problem_stmt}\n\n"
-                "Please start by exploring the codebase to understand the issue, then implement the fix.\n"
+                "Start by exploring the codebase, then implement the fix.\n"
             )
             (instance_res_dir / "problem_statement_for_pywen.txt").write_text(prompt, encoding="utf-8")
     
