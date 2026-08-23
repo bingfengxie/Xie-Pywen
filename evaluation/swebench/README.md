@@ -2,7 +2,7 @@
 
 
 ---
-## 已跑通的简化过程
+## 简化的测评脚本（已跑通）
 
 # 1. 重构建镜像（必须 --no-cache，改了 Python 源码）
 docker build --no-cache -f Dockerfile.pywen-agent -t pywen/agent:0.1 .
