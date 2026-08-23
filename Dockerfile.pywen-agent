@@ -20,7 +20,13 @@ RUN uv --version && uv sync --all-extras --frozen \
  && .venv/bin/python -V \
  && .venv/bin/python -c "import sys; print('shim->', sys.executable)" \
  && .venv/bin/python -m pip -V || true \
- && pywen -h >/dev/null 2>&1 || true
+ && pywen -h >/dev/null 2>&1 || true \
+ && ln -sf /opt/Pywen/.venv/bin/activate_this.py /opt/Pywen/.venv/bin/__pywen_setup_check || true \
+ && ( ls .venv/bin/pywen >/dev/null 2>&1 || \
+      ( .venv/bin/python -c "from pywen.main import main" && \
+        printf '#!/bin/bash\\nexec /opt/Pywen/.venv/bin/python -c \"from pywen.main import main; main()\" \"\\$@\"\\n' \
+        > .venv/bin/pywen && chmod +x .venv/bin/pywen ) ) \
+ && .venv/bin/pywen -h >/dev/null 2>&1
 
 RUN echo "uv at: $(command -v uv)" && ls -l /root/.local/bin/uv && ls -la /root/.local/share/uv || true
 

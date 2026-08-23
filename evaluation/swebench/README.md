@@ -166,9 +166,11 @@ python evaluation/swebench/run_evaluation.py --limit 100 --force
 ```bash
 # 提交到 SWE-bench Lite（test 分割）
 sb-cli submit swe-bench_lite test \
-    --predictions_path evaluation/results/SWE-bench_SWE-bench_Lite_pywen-agent/predictions.json \
+    --predictions_path evaluation/swebench/results/SWE-bench_SWE-bench_Lite_pywen-agent/predictions.json \
     --run_id my_run_name
 ```
+# 本地评估
+swebench eval lite -p evaluation/swebench/results/SWE-bench_SWE-bench_Lite_pywen-agent/predictions.json --run-id bf0823 -j 2
 
 **数据集对照表**：
 
