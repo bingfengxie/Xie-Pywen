@@ -73,3 +73,25 @@ class GlobTool(BaseTool):
                 }
             }
         return res
+
+
+@register_tool(name="find", providers=["claude", "pywen"])
+class FindTool(GlobTool):
+    """
+    GlobTool 的别名工具。
+
+    一些模型（特别是微调后的 SWE-bench 风格模型）会优先使用名为 `find` 的工具来做
+    文件查找；如果注册表中不存在这个名字，会直接抛出 KeyError 并把整条对话打断，
+    导致 SWE-bench 评估实例以「No patch」告终。
+
+    通过注册一个 `find` 别名直接复用 GlobTool 的执行与 build 逻辑，可以
+    让两种工具名都被正确解析、执行，避免无意义的失败。
+    """
+
+    name = "find"
+    display_name = "Find Files (find alias)"
+    description = (
+        "Find files using glob patterns (alias of glob). "
+        "Accepts pattern (e.g. '**/*.py') and optional recursive (default True). "
+        "Returns matching file paths, one per line."
+    )

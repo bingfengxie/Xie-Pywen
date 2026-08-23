@@ -43,8 +43,22 @@ class PywenAgent(BaseAgent):
     async def run(self, user_message: str) -> AsyncGenerator[AgentEvent, None]:
         """Run agent with streaming output and task continuation."""
         model_name = self.config_mgr.get_active_model_name() or ""
-        max_tokens = TokenLimits.get_limit("qwen", model_name)
+        # ✅ 使用 Agent 实际配置的 provider 查表（之前写死 "qwen" 会导致 glm 模型
+        # 落到 MODEL_LIMITS["qwen"] 的默认值 40K，从而让 memory_monitor/cli 认为
+        # 40K+ tokens 就算超限，但 glm-4.5-air 实际能支持 131K，结果产生「模型
+        # 端报 Prompt exceeds max length 但 Agent 端完全没压缩」的错配）
+        provider_name = self.config_mgr.get_active_agent().provider or "pywen"
+        max_tokens = TokenLimits.get_limit(provider_name, model_name)
+        # 再兜底：如果查表结果 < 50K（典型回落到默认 40K），且当前模型属于 glm 系列
+        # （glm-4.5-air=131K / glm-4.6≈200K / glm-4.7=200K），按 glm 主流 200K 兜底，
+        # 避免因 provider 写错或 token_limits 漏配导致压缩逻辑误判
+        if max_tokens < 50000 and "glm" in (model_name or "").lower():
+            max_tokens = 200000 - 20000
         self.cli.set_max_context_tokens(max_tokens)
+        # 把本次运行确定的 max_tokens 存下来，供每轮 _process_turn_stream 截断使用
+        self._current_agent_max_tokens = max_tokens
+        self._current_agent_model = model_name
+        self._current_agent_provider = provider_name
         await self.setup_tools_mcp()
         self.current_turn_index = 0
         session_stats.record_task_start(self.type)
@@ -101,7 +115,65 @@ class PywenAgent(BaseAgent):
         tool_calls_pending: list | None = None
 
         tokens_used = sum(self.approx_token_count(m.content or "") for m in self.conversation_history)
-        self.cli.set_current_tokens(tokens_used)
+        # 加上 tools schema 的粗估（每个工具描述 + 参数，约 500 tokens/工具）
+        tools_tokens_est = len(tools) * 500
+        tokens_used_total = tokens_used + tools_tokens_est
+        self.cli.set_current_tokens(tokens_used_total)
+
+        # ============================================================
+        # 🚀 发送前预截断：如果估算 tokens 超过 limit，就强制裁剪历史消息
+        # 避免出现模型端报 400 / code=1261 "Prompt exceeds max length"
+        # 但 Agent 侧完全不知道的情况（之前 memory_monitor 只在 92% 触发，
+        # 对于 glm-4.5-air 实际 131K 而 Agent 以为只有 40K 的场景，根本
+        # 不会触发压缩，结果必然爆）
+        # ============================================================
+        limit = getattr(self, "_current_agent_max_tokens", None) or 40000
+        if tokens_used_total > limit:
+            self.cli.print(
+                f"⚠️  Tokens overflow: est. {tokens_used_total} > limit {limit}. "
+                "Trimming history before LLM call (retain system + last msgs).",
+                "yellow",
+            )
+            # 保留 system（第一条如果是 system）+ 最新的若干条消息；
+            # 同时保证 tool/assistant 成对（如果有 tool_calls）
+            kept = list(self.conversation_history)
+            # 保留 system
+            prefix_system = []
+            if kept and kept[0].role == "system":
+                prefix_system = [kept[0]]
+                kept = kept[1:]
+
+            # 目标：前缀保留后，剩余占用 tokens 不超过 70% limit
+            headroom = int(limit * 0.7) - sum(
+                self.approx_token_count(m.content or "") for m in prefix_system
+            ) - tools_tokens_est
+            headroom = max(headroom, int(limit * 0.3))
+            # 从尾部往前裁剪
+            new_tail_rev = []
+            consumed = 0
+            for m in reversed(kept):
+                mt = self.approx_token_count(m.content or "")
+                if consumed + mt > headroom:
+                    break
+                new_tail_rev.append(m)
+                consumed += mt
+            new_history = prefix_system + list(reversed(new_tail_rev))
+            # 至少保留 1 条 system + 最后一条 user（如果有的话），避免空历史
+            if not any(m.role == "user" for m in new_history):
+                users = [m for m in self.conversation_history if m.role == "user"]
+                if users:
+                    new_history.append(users[-1])
+            if not any(m.role == "system" for m in new_history) and prefix_system:
+                new_history.insert(0, prefix_system[0])
+            self.conversation_history = new_history
+            # 重建 messages，使用裁剪后的历史
+            messages = [self._convert_single_message(msg) for msg in self.conversation_history]
+            trajectory_msg = self.conversation_history.copy()
+            tokens_used_total = sum(
+                self.approx_token_count(m.content or "") for m in self.conversation_history
+            ) + tools_tokens_est
+            self.cli.set_current_tokens(tokens_used_total)
+
         async for event in self.llm_client.astream_response(messages= messages, tools= tools, api = "chat"):
             if event.type == LLM_Events.REQUEST_STARTED:
                 yield AgentEvent.llm_stream_start()
