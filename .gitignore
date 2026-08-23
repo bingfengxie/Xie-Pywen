@@ -30,3 +30,4 @@ evaluation/swebench/claude_workspace/
 evaluation/swebench/pywen_workspace/
 evaluation/bfcl/gorilla/
 sb-cli-reports/
+pywen-agent.*.json
