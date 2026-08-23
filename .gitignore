@@ -3,6 +3,9 @@ __pycache__/
 *.py[oc]
 build/
 dist/
+.trae/
+.pywen/
+output/
 wheels/
 *.egg-info
 **/.DS_Store
