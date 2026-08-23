@@ -1,5 +1,30 @@
 # Pywen × SWE-bench：容器化运行指南
 
+
+---
+## 已跑通的简化过程
+
+# 1. 重构建镜像（必须 --no-cache，改了 Python 源码）
+docker build --no-cache -f Dockerfile.pywen-agent -t pywen/agent:0.1 .
+
+# 2. 验证镜像内 glm-4.5-air 的 limit 是 111,072
+docker run --rm --entrypoint /bin/sh pywen/agent:0.1 -c 'cd /opt/Pywen && .venv/bin/python -c "from pywen.config.token_limits import TokenLimits; print(TokenLimits.get_limit(\"openai\", \"glm-4.7\"))"'
+# 期望输出：180000
+
+# 3. 清理旧缓存和失败目录（我已经帮你执行过了，保险起见再跑一次）
+rm -rf /Users/xiebingfeng/pythonSpaces/Pywen/Pywen/evaluation/swebench/pywen_workspace/pywen_agent_cache/Pywen
+rm -rf /Users/xiebingfeng/pythonSpaces/Pywen/Pywen/evaluation/swebench/results/SWE-bench_SWE-bench_Lite_pywen-agent
+
+# 4. 重新生成patch（单 worker，日志清晰）
+python evaluation/swebench/run_evaluation.py \
+  --config ~/.pywen/pywen_config.yaml \
+  --limit 6 \
+  --mode e2e \
+  --max-workers 2
+
+# 5. 重跑评估
+swebench eval lite -p evaluation/swebench/results/SWE-bench_SWE-bench_Lite_pywen-agent/predictions.json --run-id bf08231923 -j 2
+
 ---
 
 ## 一、先决条件
