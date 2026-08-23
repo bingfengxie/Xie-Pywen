@@ -4,7 +4,8 @@ import os
 import shlex
 import shutil
 import traceback
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, cast
@@ -50,40 +51,128 @@ class DockerOps:
         except ImageNotFound:
             return False
 
+    # 连续重试次数达到此阈值即主动放弃，切换到下一个源
+    MAX_CONSECUTIVE_RETRIES = 10
+
+    def _stream_pull(self, full_repo_tag: str, label: str) -> None:
+        """
+        通过 Docker SDK 流式拉取镜像，边拉边打印状态，并检测错误。
+
+        增强特性：
+        - 显示层 ID 前 8 位，便于区分多层的并行进度
+        - 追踪整体进度（已完成层数 / 总层数）
+        - 检测连续 Retrying，超过 MAX_CONSECUTIVE_RETRIES 次主动放弃
+
+        full_repo_tag: 完整的镜像名（含 registry/repo:tag），如 "ghcr.io/epoch-research/abc:latest"
+        label: 日志中显示的名称（如 "ghcr.io" 或 "docker.m.daocloud.io"）
+        """
+        repo_part, _, tag_part = full_repo_tag.rpartition(":")
+        if not tag_part:
+            raise ValueError(f"Missing tag in {full_repo_tag}")
+
+        # 追踪每层状态：layer_id -> last printed line
+        layer_lines: dict = {}
+        total_layers: set = set()
+        completed_layers: set = set()
+        consecutive_retries = 0
+        last_print_overall = 0  # 上次打印整体进度时的 completed 数
+
+        for chunk in self.client.api.pull(repo_part, tag=tag_part, stream=True, decode=True):
+            if not isinstance(chunk, dict):
+                continue
+
+            # 1. 错误立即抛出
+            if "error" in chunk:
+                raise RuntimeError(f"Pull error from {label}: {chunk['error']}")
+
+            if "status" not in chunk:
+                continue
+
+            status = chunk["status"]
+            layer_id = chunk.get("id", "")
+            short_id = layer_id[:8] if layer_id else "-"
+            progress = chunk.get("progress", "")
+
+            # 2. 统计层数与完成数
+            if layer_id:
+                total_layers.add(layer_id)
+                if status in ("Pull complete", "Already exists", "Download complete"):
+                    completed_layers.add(layer_id)
+
+            # 3. 连续 Retrying 计数
+            if "Retrying" in status:
+                consecutive_retries += 1
+                if consecutive_retries >= self.MAX_CONSECUTIVE_RETRIES:
+                    raise RuntimeError(
+                        f"Aborting {label} pull after {consecutive_retries} consecutive retries "
+                        f"(network unstable)"
+                    )
+            elif status not in ("Waiting",):
+                # 任何实质进展（Downloading / Download complete / Pull complete 等）都重置计数
+                consecutive_retries = 0
+
+            # 4. 打印层级别进度（只在该层状态变化时打印）
+            line = f"   [{label}] [{short_id}] {status}{' ' + progress if progress else ''}"
+            prev = layer_lines.get(layer_id)
+            if prev != line:
+                # 当 progress 字段频繁变化时，仅在 status 变化或每 5 次更新时打印，避免刷屏
+                # 同一 status 下 progress 不断更新时，每 5 次刷新一次
+                if prev is None or prev.split("] [")[1].split("]")[0] != line.split("] [")[1].split("]")[0]:
+                    # status 字段变化，总是打印
+                    print(line)
+                    layer_lines[layer_id] = line
+                else:
+                    # 同一 status 下，progress 更新限频
+                    # 简单策略：每 5 次实际变化只打印一次
+                    counter_key = f"_counter_{layer_id}"
+                    layer_lines[counter_key] = layer_lines.get(counter_key, 0) + 1
+                    if layer_lines[counter_key] % 5 == 0:
+                        print(line)
+                        layer_lines[layer_id] = line
+
+            # 5. 每当有新层完成，打印整体进度
+            if len(completed_layers) > last_print_overall:
+                last_print_overall = len(completed_layers)
+                total = len(total_layers) if total_layers else "?"
+                print(f"   [{label}] 整体进度: {last_print_overall}/{total} 层完成")
+
     def pull_image(self, name: str, fallback_name: Optional[str] = None) -> None:
         """
         拉取 Docker 镜像。
 
         策略：
-        0. 先检查 fallback_name 是否已存在于本地（如 Docker Hub 版），存在则直接 retag
-        1. 如果 name 含第三方 registry 前缀（如 ghcr.io），优先从该 registry 拉取
-        2. 若失败且有 fallback_name（Docker Hub 名），尝试从 Docker Hub + 国内镜像拉取
-        3. Fallback 拉取成功后，会将镜像重新 tag 回 name，保证后续代码一致性
+        0. 先检查 name 是否已存在于本地 → 直接返回（避免重复拉取，这点很关键）
+        1. 再检查 fallback_name 是否已存在于本地，存在则直接 retag
+        2. 如果 name 含第三方 registry 前缀（如 ghcr.io），优先从该 registry 拉取
+        3. 若失败且有 fallback_name（Docker Hub 名），尝试从 Docker Hub 拉取
+        4. 再失败则通过国内镜像代理（镜像源前缀拼接在 repo 前，不使用不存在的 registry 参数）
+        5. 任何路径成功后，都务必用 image_exists() 真实验证
         """
         last_err = None
         is_third_party = "/" in name and name.split("/")[0] not in ("swebench", "library", None)
 
-        # 0. 如果有 fallback_name 且已存在于本地，直接 retag（跳过网络请求）
-        if fallback_name and self.image_exists(fallback_name) and not self.image_exists(name):
+        # 0. 最优先：目标镜像已存在于本地，直接返回
+        if self.image_exists(name):
+            print(f"   ✅ 本地缓存命中: {name}")
+            return
+
+        # 1. fallback_name（Docker Hub 名）已存在于本地 → 直接 retag
+        if fallback_name and self.image_exists(fallback_name):
             img = self.client.images.get(fallback_name)
             img.tag(name)
             print(f"   ✅ 本地已有 {fallback_name}，已 tag 为: {name}")
             return
 
-        # 主路径：从第三方 registry（ghcr.io 等）拉取
+        # 2. 主路径：从第三方 registry（ghcr.io 等）拉取
         if is_third_party:
             try:
                 registry = name.split("/")[0]
                 print(f"   从 {registry} 拉取: {name}")
-                last_status = ""
-                for chunk in self.client.api.pull(name, stream=True, decode=True):
-                    if "status" in chunk:
-                        line = f"   [{registry}] {chunk['status']}"
-                        if line != last_status:
-                            print(line)
-                            last_status = line
-                print(f"   ✅ 拉取成功: {name}")
-                return
+                self._stream_pull(name, label=registry)
+                if self.image_exists(name):
+                    print(f"   ✅ 拉取成功: {name}")
+                    return
+                raise RuntimeError("Stream completed but image not found locally")
             except Exception as e:
                 last_err = e
                 print(f"   ⚠️  {registry} 拉取失败: {e}")
@@ -96,40 +185,43 @@ class DockerOps:
             dh_name = name
             need_tag_back = False
 
-        # Fallback: 从 Docker Hub 拉取
+        # 3. Fallback: 从 Docker Hub 拉取
         try:
             self.client.images.pull(dh_name)
             if need_tag_back:
                 self.client.images.get(dh_name).tag(name)
-                print(f"   ✅ Docker Hub fallback 成功，已 tag 为: {name}")
-            return
+            if self.image_exists(name):
+                print(f"   ✅ Docker Hub fallback 成功: {name}")
+                return
+            raise RuntimeError("Docker Hub pull completed but image not found")
         except Exception as e:
             last_err = e
 
-        # 国内镜像代理动态转发（作为最后兜底）
+        # 4. 国内镜像代理动态转发（作为最后兜底）
+        #    注意：Docker SDK 不支持 registry 参数，必须把镜像源前缀拼到 repo 字符串前
         for mirror in self.DOCKER_MIRRORS:
             try:
                 repo, _, tag = dh_name.rpartition(":")
                 tag = tag or "latest"
 
-                print(f"   Docker Hub 直连失败，尝试镜像源 {mirror} ...")
-                last_status = ""
-                for chunk in self.client.api.pull(repo, tag=tag, registry=mirror, stream=True, decode=True):
-                    if "status" in chunk:
-                        status = chunk["status"]
-                        progress = chunk.get("progress", "")
-                        line = f"   [{mirror}] {status}{' ' + progress if progress else ''}"
-                        if line != last_status:
-                            print(line)
-                            last_status = line
+                # 正确的做法：把镜像源前缀拼在 repo 前，组成完整 repo 名
+                mirrored_repo_tag = f"{mirror}/{repo}:{tag}"
 
-                mirrored_name = f"{mirror}/{repo}:{tag}"
-                img = self.client.images.get(mirrored_name)
+                print(f"   Docker Hub 直连失败，尝试镜像源 {mirror} ...")
+                self._stream_pull(mirrored_repo_tag, label=mirror)
+
+                if not self.image_exists(mirrored_repo_tag):
+                    raise RuntimeError("Mirror pull completed but image not found")
+
+                img = self.client.images.get(mirrored_repo_tag)
                 img.tag(dh_name)
                 if need_tag_back:
                     img.tag(name)
-                print(f"   ✅ 镜像 {dh_name} 拉取成功（通过 {mirror}）")
-                return
+
+                if self.image_exists(name):
+                    print(f"   ✅ 镜像 {name} 拉取成功（通过 {mirror}）")
+                    return
+                raise RuntimeError("Retag succeeded but target name missing")
             except Exception as e:
                 last_err = e
                 print(f"   ⚠️  镜像源 {mirror} 失败: {e}")
@@ -312,6 +404,9 @@ class BenchmarkEvaluation:
         self.task_results_dir = self.results_dir / self.task_id
         self.task_results_dir.mkdir(parents=True, exist_ok=True)
 
+        # 单实例运行超时（秒）。防止 LLM 调用卡死或 pywen 无输出时整体卡住
+        self.instance_timeout_seconds = int(os.environ.get("PYWEN_EVAL_INSTANCE_TIMEOUT", 60 * 30))
+
         if instance_ids is not None:
             self.instance_ids = instance_ids
         else:
@@ -412,17 +507,17 @@ class BenchmarkEvaluation:
                 self.ops.pull_image(epoch_name, fallback_name=dh_name)
 
     def _is_instance_completed(self, instance_id: str) -> bool:
-        """检查实例是否已完成（存在 patch 或 run.log）"""
+        """检查实例是否已真正完成。
+
+        判定规则（更严格，避免误判为已完成而跳过）：
+        - patch 文件存在且非空  → 已完成
+        - 否则一律视为未完成（log 非空只能说明跑过，不能代表已完成，很可能是失败了，允许重跑）
+        """
         instance_res_dir = self.task_results_dir / instance_id
         patch_path = instance_res_dir / f"{instance_id}.patch"
-        log_path = instance_res_dir / "run.log"
-        
-        # 如果 patch 文件存在且非空，认为已完成
         if patch_path.exists() and patch_path.stat().st_size > 0:
             return True
-        
-        # 如果 log 文件存在且非空，也认为已完成（即使没有生成 patch）
-        return bool(log_path.exists() and log_path.stat().st_size > 0)
+        return False
 
     def run_one_instance(self, instance_id: str):
         # Skip if already completed
@@ -497,25 +592,59 @@ class BenchmarkEvaluation:
     
             quoted_prompt = shlex.quote(prompt)
             # 在启动 pywen 前激活 conda testbed 环境，确保 pywen 及其子进程（bash_tool）都能使用正确的 Python 环境
-            run_cmd = f"""
-cd /testbed && \
-source /opt/miniconda3/etc/profile.d/conda.sh && \
-conda activate testbed && \
-{AGENT_IMAGE_PATH_IN_CONTAINER}/.venv/bin/pywen \
---config /results/{self.config_dest.name} \
---permission-mode yolo \
---agent {shlex.quote(self.agent_name)} \
--p {quoted_prompt}
-"""
-            output = ops.exec_sh(container, run_cmd, check=False)
-            (instance_res_dir / "run.log").write_text(output, encoding="utf-8")
-    
+            # 注意：这里通过 container 名称 + docker CLI + 重定向直接落盘到 /results/run.log
+            # 这样 run.log 不会等 pywen 整个结束才 flush 写入，便于观察/调试；同时用 timeout 避免卡死。
+            # 命令末尾加 '|| true' 防止 shell 非零退出让 docker exec 产生冗余错误信息（我们之后自己读 run.log）。
+            inner_cmd = (
+                "cd /testbed && "
+                "source /opt/miniconda3/etc/profile.d/conda.sh && "
+                "conda activate testbed && "
+                f"{AGENT_IMAGE_PATH_IN_CONTAINER}/.venv/bin/pywen "
+                f"--config /results/{self.config_dest.name} "
+                "--permission-mode yolo "
+                f"--agent {shlex.quote(self.agent_name)} "
+                f"-p {quoted_prompt} "
+                "> /results/run.log 2>&1 "
+                "|| true"
+            )
+            container_id = container.id
+
+            print(f"⏱️  Running pywen for {instance_id} (timeout={self.instance_timeout_seconds}s)...")
+            try:
+                subprocess.run(
+                    [
+                        "docker", "exec",
+                        container_id,
+                        "/bin/bash", "--noprofile", "--norc", "-lc", inner_cmd,
+                    ],
+                    timeout=self.instance_timeout_seconds,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                print(f"⏰  {instance_id} 超时（{self.instance_timeout_seconds}s），停止 pywen 并继续")
+
+            # 读取 run.log 用于 debug 输出
+            log_path = instance_res_dir / "run.log"
+            output = log_path.read_text(encoding="utf-8", errors="ignore") if log_path.exists() else ""
+
+            # 如果 run.log 是空或几乎是空，说明 pywen 根本没开始，把 stderr 额外打印便于定位
+            if len(output.strip()) < 200:
+                print(f"⚠️  {instance_id} 运行日志很短（{len(output)} 字符），可能执行异常")
+                if output.strip():
+                    print(output[-500:])
+
             patch_out = ops.exec_sh(container, "cd /testbed && git diff", check=False)
             if patch_out.strip():
                 (instance_res_dir / f"{instance_id}.patch").write_text(patch_out, encoding="utf-8")
                 print(f"✅ Patch saved: {instance_id}")
             else:
                 print(f"⚠️  No patch generated for {instance_id}")
+                # 没有 patch 时把 run.log 最后 40 行打印出来，帮助快速定位失败原因
+                tail_lines = output.strip().splitlines()[-40:]
+                if tail_lines:
+                    print(f"---- run.log tail ({instance_id}) ----")
+                    print("\n".join(tail_lines))
+                    print("-------------------------------")
     
         except Exception as e:
             print(f"Error running {instance_id}: {e}")
@@ -561,7 +690,12 @@ conda activate testbed && \
         import json
         
         if instance_ids is None:
-            instance_ids = [item["instance_id"] for item in self.dataset]
+            # 与 run_all 保持一致：仅收集 self.instance_ids（即被 --limit / --instance-ids / --pattern 过滤后的列表）
+            # 否则 --limit 2 执行后，collect 仍会扫全数据集，产生 300 "no patch" 的假告警
+            instance_ids = list(self.instance_ids)
+        else:
+            # 用户显式传了 instance_ids，必须在列表范围内
+            instance_ids = [iid for iid in instance_ids if iid in self.instance_ids]
         
         predictions = []
         found_count = 0
